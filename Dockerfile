@@ -4,7 +4,7 @@
 # Build: install dependencies (better-sqlite3 compiles for the target
 # platform), generate the Prisma client, and build Next.js.
 # ---------------------------------------------------------------------------
-FROM node:26 AS build
+FROM node:24.24.0 AS build
 WORKDIR /app
 
 COPY package.json package-lock.json ./
@@ -21,7 +21,7 @@ RUN npx prisma generate && npm run build
 # ---------------------------------------------------------------------------
 # Run: slim runtime image with the built app.
 # ---------------------------------------------------------------------------
-FROM node:26-slim AS run
+FROM node:24.24.0-slim AS run
 WORKDIR /app
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
