@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { useForm } from "react-hook-form";
+import { useForm, useWatch } from "react-hook-form";
 import { toast } from "sonner";
 import { createItem, updateItem } from "@/lib/actions/items";
 import { itemFormSchema, type ItemFormValues } from "@/lib/domain/schemas";
@@ -57,13 +57,14 @@ export function ItemFormDialog({
     register,
     handleSubmit,
     reset,
-    watch,
+    control,
     setValue,
     formState: { errors, isSubmitting },
   } = useForm<ItemFormValues>({
     resolver: zodResolver(itemFormSchema),
     defaultValues: { title: "", description: "", linkedProjectId: "" },
   });
+  const linkedProjectId = useWatch({ control, name: "linkedProjectId" });
 
   React.useEffect(() => {
     if (open) {
@@ -83,25 +84,29 @@ export function ItemFormDialog({
         : "New Idea";
 
   async function onSubmit(values: ItemFormValues) {
-    const result =
-      mode === "edit" && initial
-        ? await updateItem(initial.id, values)
-        : await createItem(
-            mode === "create-project" ? "project" : "idea",
-            values,
-          );
+    try {
+      const result =
+        mode === "edit" && initial
+          ? await updateItem(initial.id, values)
+          : await createItem(
+              mode === "create-project" ? "project" : "idea",
+              values,
+            );
 
-    if (result.ok) {
-      toast.success(
-        mode === "edit"
-          ? "Updated"
-          : mode === "create-project"
-            ? "Project created"
-            : "Idea created",
-      );
-      onOpenChange(false);
-    } else {
-      toast.error(result.error);
+      if (result.ok) {
+        toast.success(
+          mode === "edit"
+            ? "Updated"
+            : mode === "create-project"
+              ? "Project created"
+              : "Idea created",
+        );
+        onOpenChange(false);
+      } else {
+        toast.error(result.error);
+      }
+    } catch {
+      toast.error("Could not save the item. Please try again.");
     }
   }
 
@@ -135,9 +140,12 @@ export function ItemFormDialog({
               maxLength={120}
               {...register("title")}
               aria-invalid={errors.title ? true : undefined}
+              aria-describedby={errors.title ? "item-title-error" : undefined}
             />
             {errors.title && (
-              <p className="text-sm text-destructive">{errors.title.message}</p>
+              <p id="item-title-error" role="alert" className="text-sm text-destructive">
+                {errors.title.message}
+              </p>
             )}
           </div>
 
@@ -149,10 +157,13 @@ export function ItemFormDialog({
               id="item-description"
               placeholder="Optional details…"
               rows={4}
+              maxLength={5000}
               {...register("description")}
+              aria-invalid={errors.description ? true : undefined}
+              aria-describedby={errors.description ? "item-description-error" : undefined}
             />
             {errors.description && (
-              <p className="text-sm text-destructive">
+              <p id="item-description-error" role="alert" className="text-sm text-destructive">
                 {errors.description.message}
               </p>
             )}
@@ -160,15 +171,18 @@ export function ItemFormDialog({
 
           {isIdeaForm && (
             <div className="flex flex-col gap-1.5">
-              <label className="text-sm font-medium">Link to project</label>
+              <label htmlFor="item-linked-project" className="text-sm font-medium">
+                Link to project
+              </label>
               <Select
-                value={
-                  initial?.linkedProjectId ??
-                  (watch("linkedProjectId") || NO_PROJECT)
-                }
+                value={linkedProjectId || NO_PROJECT}
                 onValueChange={(value) => setValue("linkedProjectId", value === NO_PROJECT ? "" : value)}
               >
-                <SelectTrigger className="w-full" aria-label="Link to project">
+                <SelectTrigger
+                  id="item-linked-project"
+                  className="w-full"
+                  aria-label="Link to project"
+                >
                   <SelectValue placeholder="No project" />
                 </SelectTrigger>
                 <SelectContent>

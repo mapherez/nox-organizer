@@ -19,6 +19,7 @@ interface QueueCardProps {
   onStatus: (item: ItemView, to: Status) => void;
   onEdit: (item: ItemView) => void;
   onMove?: (item: ItemView, direction: "up" | "down") => void;
+  pending?: boolean;
 }
 
 /** A card in the Work Queue (spec §13.3, §13.4, §13.5). */
@@ -30,6 +31,7 @@ export function QueueCard({
   onStatus,
   onEdit,
   onMove,
+  pending = false,
 }: QueueCardProps) {
   const waitingOn = unsatisfiedPrerequisites(item);
   const shown = waitingOn.slice(0, MAX_BLOCKERS_SHOWN);
@@ -105,6 +107,7 @@ export function QueueCard({
         onMove={onMove}
         canMoveUp={canMoveUp}
         canMoveDown={canMoveDown}
+        pending={pending}
       />
     </div>
   );

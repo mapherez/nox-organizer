@@ -5,11 +5,14 @@ import { toast } from "sonner";
 import { changeStatus, reorderQueued } from "@/lib/actions/items";
 import {
   buildQueueModel,
+  nextPosition,
   orderedQueued,
+  reorderWithinReadinessGroup,
 } from "@/lib/domain/queue";
 import { CANNOT_START_ERROR, isSatisfied } from "@/lib/domain/status";
 import type { ItemOption, ItemView, Status } from "@/lib/domain/types";
 import { Button } from "@/components/ui/button";
+import { PageHeader } from "@/components/layout/page-header";
 import { ItemFormDialog, type ItemFormMode } from "@/components/items/item-form-dialog";
 import { QueueCard } from "./queue-card";
 
@@ -25,19 +28,30 @@ type QueueUpdate =
 /** Apply an optimistic queue update to a list of items. */
 function queueReducer(current: ItemView[], update: QueueUpdate): ItemView[] {
   if (update.type === "status") {
-    return current.map((item) =>
-      item.id === update.id ? { ...item, status: update.status } : item,
-    );
+    return current.map((item) => {
+      if (item.id !== update.id) return item;
+      if (update.status === "queued" && item.status !== "queued") {
+        const positions = current
+          .filter((entry) => entry.status === "queued")
+          .map((entry) => entry.position)
+          .filter((position): position is number => position !== null);
+        return { ...item, status: update.status, position: nextPosition(positions) };
+      }
+      return { ...item, status: update.status };
+    });
   }
   if (update.type === "move") {
-    const queued = orderedQueued(current);
-    const index = queued.findIndex((item) => item.id === update.id);
-    const target = update.direction === "up" ? index - 1 : index + 1;
-    if (index === -1 || target < 0 || target >= queued.length) return current;
-    const list = [...queued];
-    const [moved] = list.splice(index, 1);
-    list.splice(target, 0, moved);
-    const positions = new Map(list.map((entry, i) => [entry.id, i + 1]));
+    const queued = orderedQueued(current).map((item) => ({
+      ...item,
+      blocked: item.blockedBy.some((dependency) => !isSatisfied(dependency.status)),
+    }));
+    const reordered = reorderWithinReadinessGroup(
+      queued,
+      update.id,
+      update.direction,
+    );
+    if (!reordered) return current;
+    const positions = new Map(reordered.map((entry, index) => [entry.id, index + 1]));
     return current.map((entry) =>
       entry.status === "queued" && positions.has(entry.id)
         ? { ...entry, position: positions.get(entry.id)! }
@@ -74,25 +88,47 @@ function SectionHeader({ title, count }: { title: string; count: number }) {
 export function QueueView({ items, projects }: QueueViewProps) {
   const [optimisticItems, applyUpdate] = React.useOptimistic(items, queueReducer);
   const [, startTransition] = React.useTransition();
+  const [pendingIds, setPendingIds] = React.useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const pendingRef = React.useRef<Set<string>>(new Set());
   const [formMode, setFormMode] = React.useState<ItemFormMode | null>(null);
   const [editItem, setEditItem] = React.useState<ItemView | null>(null);
 
   const model = React.useMemo(() => buildQueueModel(optimisticItems), [optimisticItems]);
-  const queuePosition = React.useMemo(
-    () => new Map(orderedQueued(optimisticItems).map((item, index) => [item.id, index])),
-    [optimisticItems],
-  );
 
   const queueEmpty =
     model.inProgress.length === 0 &&
     model.ready.length === 0 &&
     model.blocked.length === 0;
 
-  function runTransition(update: QueueUpdate, action: Promise<{ ok: boolean; error?: string }>) {
+  function runTransition(
+    update: QueueUpdate,
+    action: () => Promise<{ ok: boolean; error?: string }>,
+  ) {
+    const id = update.id;
+    if (pendingRef.current.has(id)) return;
+    pendingRef.current.add(id);
+    setPendingIds((current) => new Set(current).add(id));
     startTransition(async () => {
       applyUpdate(update);
-      const result = await action;
-      if (!result.ok) toast.error(result.error);
+      try {
+        const result = await action();
+        if (!result.ok) {
+          toast.error(result.error);
+          return;
+        }
+        if (update.type === "status") toast.success("Status updated");
+      } catch {
+        toast.error("Could not update the item. Please try again.");
+      } finally {
+        pendingRef.current.delete(id);
+        setPendingIds((current) => {
+          const next = new Set(current);
+          next.delete(id);
+          return next;
+        });
+      }
     });
   }
 
@@ -104,14 +140,14 @@ export function QueueView({ items, projects }: QueueViewProps) {
     }
     runTransition(
       { type: "status", id: item.id, status: to },
-      changeStatus(item.id, to),
+      () => changeStatus(item.id, to),
     );
   }
 
   function handleMove(item: ItemView, direction: "up" | "down") {
     runTransition(
       { type: "move", id: item.id, direction },
-      reorderQueued(item.id, direction),
+      () => reorderQueued(item.id, direction),
     );
   }
 
@@ -120,18 +156,29 @@ export function QueueView({ items, projects }: QueueViewProps) {
   }
 
   const moveProps = (item: ItemView) => {
-    const index = queuePosition.get(item.id);
-    const lastIndex = queuePosition.size - 1;
+    const group = model.ready.some((entry) => entry.id === item.id)
+      ? model.ready
+      : model.blocked;
+    const index = group.findIndex((entry) => entry.id === item.id);
     return {
-      canMoveUp: index !== undefined && index > 0,
-      canMoveDown: index !== undefined && index < lastIndex,
+      canMoveUp: index > 0,
+      canMoveDown: index >= 0 && index < group.length - 1,
     };
   };
 
+  const pageHeader = (
+    <PageHeader
+      title="Work Queue"
+      description="What is in progress, what is ready, and what is blocked."
+    />
+  );
+
   if (queueEmpty) {
     return (
-      <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed py-16 text-center">
-        <h2 className="text-lg font-semibold">Your queue is empty.</h2>
+      <div className="flex flex-col gap-6">
+        {pageHeader}
+        <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed py-16 text-center">
+          <h2 className="text-lg font-semibold">Your queue is empty.</h2>
         <p className="max-w-sm text-sm text-muted-foreground">
           Add a project or idea and put it in the queue.
         </p>
@@ -147,12 +194,14 @@ export function QueueView({ items, projects }: QueueViewProps) {
           mode={formMode ?? "create-project"}
           projects={projects}
         />
+        </div>
       </div>
     );
   }
 
   return (
     <div className="flex flex-col gap-8">
+      {pageHeader}
       {model.inProgress.length > 0 && (
         <section aria-label="In progress">
           <SectionHeader title="In progress" count={model.inProgress.length} />
@@ -166,6 +215,7 @@ export function QueueView({ items, projects }: QueueViewProps) {
                 canMoveDown={false}
                 onStatus={handleStatus}
                 onEdit={handleEdit}
+                pending={pendingIds.has(item.id)}
               />
             ))}
           </div>
@@ -187,6 +237,7 @@ export function QueueView({ items, projects }: QueueViewProps) {
                 nextUp={item.id === model.nextUpId}
                 onStatus={handleStatus}
                 onEdit={handleEdit}
+                pending={pendingIds.has(item.id)}
                 onMove={handleMove}
                 {...moveProps(item)}
               />
@@ -206,6 +257,7 @@ export function QueueView({ items, projects }: QueueViewProps) {
                 nextUp={false}
                 onStatus={handleStatus}
                 onEdit={handleEdit}
+                pending={pendingIds.has(item.id)}
                 onMove={handleMove}
                 {...moveProps(item)}
               />

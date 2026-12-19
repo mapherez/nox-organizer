@@ -2,12 +2,12 @@
 
 import * as React from "react";
 import Link from "next/link";
-import { toast } from "sonner";
-import { changeStatus } from "@/lib/actions/items";
 import type { ItemOption, ItemView, Status } from "@/lib/domain/types";
 import { timeAgo } from "@/lib/utils/dates";
 import { Button } from "@/components/ui/button";
+import { PageHeader } from "@/components/layout/page-header";
 import { ItemActions } from "@/components/items/item-actions";
+import { useItemStatus } from "@/components/items/use-item-status";
 import { ItemFormDialog, type ItemFormMode } from "@/components/items/item-form-dialog";
 import { StatusBadge } from "@/components/items/badges";
 import { cn } from "cn";
@@ -59,36 +59,43 @@ export function ProjectsView({
   const [filter, setFilter] = React.useState<ProjectFilter>("current");
   const [formMode, setFormMode] = React.useState<ItemFormMode | null>(null);
   const [editItem, setEditItem] = React.useState<ItemView | null>(null);
+  const { items: optimisticItems, updateStatus, pendingIds } = useItemStatus(items);
 
   const projectsList = React.useMemo(
     () =>
-      items
+      optimisticItems
         .filter((item) => item.kind === "project")
         .filter((item) => matches(item.status, filter))
         .sort((a, b) => {
           const rank = STATUS_RANK[a.status] - STATUS_RANK[b.status];
           if (rank !== 0) return rank;
           if (a.status === "queued" && b.status === "queued") {
-            return (a.position ?? 0) - (b.position ?? 0);
+            return (a.position ?? 0) - (b.position ?? 0) || a.id.localeCompare(b.id);
           }
           return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
         }),
-    [items, filter],
+    [optimisticItems, filter],
   );
 
   function handleStatus(item: ItemView, to: Status) {
     setEditItem(null);
-    void changeStatus(item.id, to).then((result) => {
-      if (!result.ok) toast.error(result.error);
-    });
+    updateStatus(item, to);
   }
 
   const filterLabel = FILTERS.find((f) => f.id === filter)?.label ?? "";
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap gap-1.5" role="group" aria-label="Filter projects">
+      <PageHeader
+        title="Projects"
+        description="Projects you are working on and your project backlog."
+      />
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div
+          className="flex flex-wrap gap-1.5 max-sm:flex-nowrap max-sm:overflow-x-auto max-sm:pb-1"
+          role="group"
+          aria-label="Filter projects"
+        >
           {FILTERS.map((f) => (
             <button
               key={f.id}
@@ -96,7 +103,7 @@ export function ProjectsView({
               aria-pressed={filter === f.id}
               onClick={() => setFilter(f.id)}
               className={cn(
-                "h-8 rounded-full border px-3 text-sm font-medium transition-colors",
+                "h-11 sm:h-9 shrink-0 rounded-full border px-3 text-sm font-medium transition-colors",
                 "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                 filter === f.id
                   ? "border-transparent bg-secondary text-foreground"
@@ -150,6 +157,7 @@ export function ProjectsView({
                 item={item}
                 onStatus={handleStatus}
                 onEdit={setEditItem}
+                pending={pendingIds.has(item.id)}
                 className="shrink-0"
               />
             </div>

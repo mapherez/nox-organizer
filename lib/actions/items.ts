@@ -6,13 +6,55 @@ import {
   buildBlockedByMap,
   wouldCreateCycle,
 } from "@/lib/domain/dependencies";
-import { nextPosition, renormalizedPositions, positionBetween } from "@/lib/domain/queue";
-import { canStart, CANNOT_START_ERROR, canTransition } from "@/lib/domain/status";
+import {
+  nextPosition,
+  renormalizedPositions,
+  reorderWithinReadinessGroup,
+} from "@/lib/domain/queue";
+import {
+  canStart,
+  CANNOT_START_ERROR,
+  canTransition,
+  isSatisfied,
+} from "@/lib/domain/status";
 import { itemFormSchema, type ItemFormValues } from "@/lib/domain/schemas";
 import type { ActionResult, ItemOption, Kind } from "@/lib/domain/types";
 
 function firstError(error: { issues: { message: string }[] }): string {
   return error.issues[0]?.message ?? "Invalid input.";
+}
+
+class TransactionConflictError extends Error {
+  code = "P2034";
+}
+
+let mutationTail: Promise<void> = Promise.resolve();
+
+async function withMutationLock<T>(operation: () => Promise<T>): Promise<T> {
+  const previous = mutationTail;
+  let release!: () => void;
+  mutationTail = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await previous;
+  try {
+    return await operation();
+  } finally {
+    release();
+  }
+}
+
+function isTransactionConflict(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = "code" in error ? String(error.code) : "";
+  const message = "message" in error ? String(error.message) : "";
+  return (
+    code === "P2034" ||
+    code === "P1008" ||
+    /SQLITE_BUSY|database is locked|SocketTimeout|Operation has timed out|transaction.*conflict/i.test(
+      message,
+    )
+  );
 }
 
 async function validateLinkedProject(
@@ -119,123 +161,165 @@ export async function changeStatus(
   id: string,
   to: "backlog" | "queued" | "in_progress" | "done" | "dropped",
 ): Promise<ActionResult> {
-  const prisma = await getPrisma();
-  const item = await prisma.item.findUnique({ where: { id } });
-  if (!item) return { ok: false, error: "Item not found." };
-  if (!canTransition(item.status, to)) {
-    return { ok: false, error: "That status change is not allowed." };
-  }
+  return withMutationLock(async () => {
+    const prisma = await getPrisma();
+    let lastError: unknown;
 
-  if (to === "in_progress") {
-    const deps = await prisma.dependency.findMany({
-      where: { itemId: id },
-      select: { prerequisite: { select: { status: true } } },
-    });
-    if (!canStart(deps.map((d) => ({ prerequisiteStatus: d.prerequisite.status })))) {
-      return { ok: false, error: CANNOT_START_ERROR };
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const item = await prisma.item.findUnique({ where: { id } });
+        if (!item) return { ok: false, error: "Item not found." };
+        if (!canTransition(item.status, to)) {
+          return { ok: false, error: "That status change is not allowed." };
+        }
+
+        if (to === "in_progress") {
+          const deps = await prisma.dependency.findMany({
+            where: { itemId: id },
+            select: { prerequisite: { select: { status: true } } },
+          });
+          if (!canStart(deps.map((d) => ({ prerequisiteStatus: d.prerequisite.status })))) {
+            return { ok: false, error: CANNOT_START_ERROR };
+          }
+        }
+
+        const data: { status: typeof to; position?: number } = { status: to };
+        // Entering the queue from any other status gets a fresh end position.
+        if (to === "queued" && item.status !== "queued") {
+          const positions = await prisma.item.findMany({
+            where: { status: "queued" },
+            select: { position: true },
+          });
+          data.position = nextPosition(
+            positions
+              .map((p) => p.position)
+              .filter((p): p is number => p !== null),
+          );
+        }
+
+        const updated = await prisma.item.updateMany({
+          where: { id, status: item.status },
+          data,
+        });
+        if (updated.count !== 1) {
+          lastError = new TransactionConflictError("Status changed concurrently");
+          continue;
+        }
+        refresh();
+        return { ok: true, data: undefined };
+      } catch (error) {
+        lastError = error;
+        if (!isTransactionConflict(error)) throw error;
+      }
     }
-  }
 
-  const data: { status: typeof to; position?: number } = { status: to };
-
-  // Entering the queue from the backlog gets a fresh, end-of-queue position.
-  if (to === "queued" && item.status === "backlog") {
-    const positions = await prisma.item.findMany({
-      where: { status: "queued" },
-      select: { position: true },
-    });
-    data.position = nextPosition(
-      positions
-        .map((p) => p.position)
-        .filter((p): p is number => p !== null),
-    );
-  }
-
-  await prisma.item.update({ where: { id }, data });
-  refresh();
-  return { ok: true, data: undefined };
+    throw lastError;
+  });
 }
 
 /** Convert a standalone, unfinished idea into a project (spec §10). */
 export async function convertToProject(id: string): Promise<ActionResult> {
-  const prisma = await getPrisma();
-  const item = await prisma.item.findUnique({ where: { id } });
-  if (!item) return { ok: false, error: "Item not found." };
+  return withMutationLock(async () => {
+    const prisma = await getPrisma();
+    const item = await prisma.item.findUnique({ where: { id } });
+    if (!item) return { ok: false, error: "Item not found." };
 
-  if (item.kind !== "idea") {
-    return { ok: false, error: "Only ideas can be converted to projects." };
-  }
-  if (item.linkedProjectId) {
-    return {
-      ok: false,
-      error: "This idea is linked to a project, so it cannot be converted.",
-    };
-  }
-  if (!["backlog", "queued", "in_progress"].includes(item.status)) {
-    return {
-      ok: false,
-      error: "Only backlog, queued or in-progress ideas can be converted.",
-    };
-  }
+    if (item.kind !== "idea") {
+      return { ok: false, error: "Only ideas can be converted to projects." };
+    }
+    if (item.linkedProjectId) {
+      return {
+        ok: false,
+        error: "This idea is linked to a project, so it cannot be converted.",
+      };
+    }
+    if (!["backlog", "queued", "in_progress"].includes(item.status)) {
+      return {
+        ok: false,
+        error: "Only backlog, queued or in-progress ideas can be converted.",
+      };
+    }
 
-  await prisma.item.update({ where: { id }, data: { kind: "project" } });
-  refresh();
-  return { ok: true, data: undefined };
+    const updated = await prisma.item.updateMany({
+      where: { id, kind: "idea", linkedProjectId: null, status: item.status },
+      data: { kind: "project" },
+    });
+    if (updated.count !== 1) {
+      return { ok: false, error: "Item changed concurrently. Please try again." };
+    }
+    refresh();
+    return { ok: true, data: undefined };
+  });
 }
 
 /**
- * Reorder a queued item one step up or down in the shared queue order.
- * Uses fractional positions; renormalizes if the gap runs out.
+ * Reorder within the visible Ready or Blocked group. The read, decision and
+ * writes happen in one transaction; conflicts are retried against a fresh
+ * snapshot so concurrent tabs cannot overwrite each other's move.
  */
 export async function reorderQueued(
   id: string,
   direction: "up" | "down",
 ): Promise<ActionResult<{ moved: boolean }>> {
-  const prisma = await getPrisma();
+  return withMutationLock(async () => {
+    const prisma = await getPrisma();
+  let lastError: unknown;
 
-  const queued = await prisma.item.findMany({
-    where: { status: "queued" },
-    select: { id: true, position: true },
-    orderBy: { position: "asc" },
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const result = await prisma.$transaction(async (tx) => {
+        const queued = await tx.item.findMany({
+          where: { status: "queued" },
+          orderBy: [{ position: "asc" }, { id: "asc" }],
+          select: {
+            id: true,
+            position: true,
+            dependsOn: {
+              select: { prerequisite: { select: { status: true } } },
+            },
+          },
+        });
+
+        if (!queued.some((item) => item.id === id)) {
+          return { ok: false as const, error: "This item is not in the queue." };
+        }
+
+        const entries = queued.map((item) => ({
+          id: item.id,
+          position: item.position,
+          blocked: item.dependsOn.some(
+            (dependency) => !isSatisfied(dependency.prerequisite.status),
+          ),
+        }));
+        const reordered = reorderWithinReadinessGroup(entries, id, direction);
+        if (!reordered) return { ok: true as const, data: { moved: false } };
+
+        const positions = renormalizedPositions(reordered.length);
+        for (let index = 0; index < reordered.length; index++) {
+          const updated = await tx.item.updateMany({
+            where: {
+              id: reordered[index].id,
+              position: reordered[index].position,
+            },
+            data: { position: positions[index] },
+          });
+          if (updated.count !== 1) {
+            throw new TransactionConflictError("Queue changed concurrently");
+          }
+        }
+        return { ok: true as const, data: { moved: true } };
+      });
+
+      if (result.ok && result.data.moved) refresh();
+      return result;
+    } catch (error) {
+      lastError = error;
+      if (!isTransactionConflict(error)) throw error;
+    }
+  }
+
+  throw lastError;
   });
-
-  const index = queued.findIndex((item) => item.id === id);
-  if (index === -1) return { ok: false, error: "This item is not in the queue." };
-
-  const target = direction === "up" ? index - 1 : index + 1;
-  if (target < 0 || target >= queued.length) {
-    return { ok: true, data: { moved: false } };
-  }
-
-  const prev =
-    direction === "up" ? queued[index - 2]?.position ?? null : queued[index + 1].position;
-  const next =
-    direction === "up"
-      ? queued[index - 1].position
-      : queued[index + 2]?.position ?? null;
-
-  const newPosition = positionBetween(prev, next);
-
-  if (newPosition !== null) {
-    await prisma.item.update({
-      where: { id },
-      data: { position: newPosition },
-    });
-  } else {
-    // Gap too small: renormalize the whole queue around the move.
-    const moved = [...queued];
-    const [item] = moved.splice(index, 1);
-    moved.splice(target, 0, item);
-    const positions = renormalizedPositions(moved.length);
-    await prisma.$transaction(
-      moved.map((entry, i) =>
-        prisma.item.update({ where: { id: entry.id }, data: { position: positions[i] } }),
-      ),
-    );
-  }
-
-  refresh();
-  return { ok: true, data: { moved: true } };
 }
 
 /** Minimal project options for the "link to project" select. */

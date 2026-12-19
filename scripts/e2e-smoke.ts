@@ -212,7 +212,8 @@ async function main() {
   console.log("\nAC2b: drop + restore lifecycle");
   const lastCard = cards.last();
   const lastTitle = (await lastCard.locator("a.text-base").textContent())?.trim() ?? "";
-  await lastCard.getByRole("button", { name: "Drop" }).click();
+  await lastCard.getByRole("button", { name: "More actions" }).click();
+  await page.getByRole("menuitem", { name: "Drop", exact: true }).click();
   await page.waitForTimeout(500);
   // Filter to visible elements: hidden Activity DOM from previously visited
   // routes may still contain stale copies of the queue.

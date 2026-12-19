@@ -16,6 +16,7 @@ import {
   nextPosition,
   orderedQueued,
   positionBetween,
+  reorderWithinReadinessGroup,
   renormalizedPositions,
 } from "../lib/domain/queue";
 import type { ItemView, Status } from "../lib/domain/types";
@@ -196,6 +197,64 @@ test("orderedQueued interleaves by position", () => {
     item({ id: "d", status: "backlog" }),
   ];
   assert.deepEqual(orderedQueued(items).map((i) => i.id), ["a", "b", "c"]);
+});
+
+test("orders null and duplicate positions deterministically by id", () => {
+  const items = [
+    item({ id: "b", status: "queued", position: 1 }),
+    item({ id: "a", status: "queued", position: 1 }),
+    item({ id: "c", status: "queued", position: null }),
+  ];
+  assert.deepEqual(orderedQueued(items).map((entry) => entry.id), ["c", "a", "b"]);
+});
+
+test("reorder uses id as a tiebreaker for duplicate positions", () => {
+  const entries = [
+    { id: "b", position: 1, blocked: false },
+    { id: "a", position: 1, blocked: false },
+    { id: "c", position: 2, blocked: false },
+  ];
+  const reordered = reorderWithinReadinessGroup(entries, "c", "up");
+  assert.deepEqual(
+    reordered?.map((entry) => entry.id),
+    ["a", "c", "b"],
+  );
+});
+
+console.log("\nreadiness-group reordering");
+
+test("swaps Ready items across an interleaved Blocked item", () => {
+  const entries = [
+    { id: "ready-1", position: 1, blocked: false },
+    { id: "blocked-1", position: 2, blocked: true },
+    { id: "ready-2", position: 3, blocked: false },
+  ];
+  const reordered = reorderWithinReadinessGroup(entries, "ready-2", "up");
+  assert.deepEqual(
+    reordered?.map((entry) => entry.id),
+    ["ready-2", "blocked-1", "ready-1"],
+  );
+});
+
+test("returns null when there is no neighbor in the same group", () => {
+  const entries = [
+    { id: "ready", position: 1, blocked: false },
+    { id: "blocked", position: 2, blocked: true },
+  ];
+  assert.equal(reorderWithinReadinessGroup(entries, "ready", "up"), null);
+  assert.equal(reorderWithinReadinessGroup(entries, "blocked", "down"), null);
+});
+
+test("reorders entries with null positions deterministically", () => {
+  const entries = [
+    { id: "first", position: null, blocked: false },
+    { id: "second", position: 2, blocked: false },
+  ];
+  const reordered = reorderWithinReadinessGroup(entries, "second", "up");
+  assert.deepEqual(
+    reordered?.map((entry) => entry.id),
+    ["second", "first"],
+  );
 });
 
 console.log("\nposition arithmetic (§24)");

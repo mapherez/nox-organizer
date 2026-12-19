@@ -12,13 +12,12 @@ import {
 import { toast } from "sonner";
 import {
   addDependency,
-  changeStatus,
   convertToProject,
   removeDependency,
   updateItem,
 } from "@/lib/actions/items";
 import { unsatisfiedPrerequisites } from "@/lib/domain/queue";
-import { CANNOT_START_ERROR, isSatisfied, STATUS_LABELS } from "@/lib/domain/status";
+import { STATUS_LABELS } from "@/lib/domain/status";
 import type { ItemOption, ItemView, Status } from "@/lib/domain/types";
 import { Button } from "@/components/ui/button";
 import {
@@ -37,6 +36,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { ItemActions } from "@/components/items/item-actions";
+import { useItemStatus } from "@/components/items/use-item-status";
 import { ItemFormDialog } from "@/components/items/item-form-dialog";
 import { KindBadge, StatusBadge } from "@/components/items/badges";
 
@@ -57,48 +57,62 @@ export function ItemDetailView({ item, items, projects }: ItemDetailViewProps) {
   const [depPickerOpen, setDepPickerOpen] = React.useState(false);
   const [depPickerError, setDepPickerError] = React.useState<string | null>(null);
   const [pendingAction, setPendingAction] = React.useState(false);
+  const { items: optimisticItems, updateStatus, pendingIds } = useItemStatus(items);
+  const currentItem =
+    optimisticItems.find((candidate) => candidate.id === item.id) ?? item;
 
-  const isIdea = item.kind === "idea";
+  const isIdea = currentItem.kind === "idea";
   const canConvert =
     isIdea &&
-    item.linkedProjectId === null &&
-    ["backlog", "queued", "in_progress"].includes(item.status);
+    currentItem.linkedProjectId === null &&
+    ["backlog", "queued", "in_progress"].includes(currentItem.status);
 
-  const pickerOptions = React.useMemo(
-    () =>
-      items
-        .filter((candidate) => candidate.id !== item.id)
-        .sort((a, b) => a.title.localeCompare(b.title)),
-    [items, item.id],
-  );
+  const pickerOptions = React.useMemo(() => {
+    // Keep reverse edges available so the server can explain cycle errors.
+    const dependencyIds = new Set(
+      item.blockedBy.map((dependency) => dependency.id),
+    );
+    return items
+      .filter(
+        (candidate) =>
+          candidate.id !== item.id && !dependencyIds.has(candidate.id),
+      )
+      .sort((a, b) => a.title.localeCompare(b.title));
+  }, [items, item.id, item.blockedBy]);
 
   function handleBack() {
+    if (document.referrer) {
+      try {
+        if (new URL(document.referrer).origin !== window.location.origin) {
+          router.push("/queue");
+          return;
+        }
+      } catch {
+        router.push("/queue");
+        return;
+      }
+    }
     if (window.history.length > 1) router.back();
     else router.push("/queue");
   }
 
   function handleStatus(to: Status) {
-    if (to === "in_progress" && item.blockedBy.some((d) => !isSatisfied(d.status))) {
-      toast.error(CANNOT_START_ERROR);
-      return;
-    }
-    void changeStatus(item.id, to).then((result) => {
-      if (!result.ok) toast.error(result.error);
-    });
+    updateStatus(currentItem, to);
   }
 
   async function handleLinkProject(projectId: string) {
     const result = await updateItem(item.id, {
       title: item.title,
       description: item.description ?? "",
-      linkedProjectId: projectId,
+      linkedProjectId: projectId === NO_PROJECT ? "" : projectId,
     });
     if (result.ok) toast.success("Updated");
     else toast.error(result.error);
   }
 
   async function handleConvert() {
-    const result = await convertToProject(item.id);
+    if (pendingIds.has(currentItem.id)) return;
+    const result = await convertToProject(currentItem.id);
     if (result.ok) toast.success("Converted to project");
     else toast.error(result.error);
   }
@@ -116,13 +130,16 @@ export function ItemDetailView({ item, items, projects }: ItemDetailViewProps) {
     }
   }
 
-  async function handleRemoveDependency(prerequisiteId: string) {
-    const result = await removeDependency(item.id, prerequisiteId);
+  async function handleRemoveDependency(itemId: string, prerequisiteId: string) {
+    const result = await removeDependency(itemId, prerequisiteId);
     if (result.ok) toast.success("Dependency removed");
     else toast.error(result.error);
   }
 
-  const unfinished = item.status === "in_progress" ? unsatisfiedPrerequisites(item) : [];
+  const unfinished =
+    currentItem.status === "in_progress"
+      ? unsatisfiedPrerequisites(currentItem)
+      : [];
 
   return (
     <div className="mx-auto flex w-full max-w-2xl flex-col gap-6">
@@ -142,19 +159,24 @@ export function ItemDetailView({ item, items, projects }: ItemDetailViewProps) {
               {item.title}
             </h1>
             <KindBadge kind={item.kind} />
-            <StatusBadge status={item.status} />
+            <StatusBadge status={currentItem.status} />
           </div>
         </div>
       </div>
 
       <div className="flex flex-col gap-2">
         <ItemActions
-          item={item}
+          item={currentItem}
           onStatus={(_i, to) => handleStatus(to)}
           onEdit={() => setEditOpen(true)}
+          pending={pendingIds.has(currentItem.id)}
         />
         {canConvert && (
-          <Button variant="outline" onClick={handleConvert}>
+          <Button
+            variant="outline"
+            disabled={pendingIds.has(currentItem.id)}
+            onClick={handleConvert}
+          >
             Convert to project
           </Button>
         )}
@@ -284,7 +306,7 @@ export function ItemDetailView({ item, items, projects }: ItemDetailViewProps) {
                           variant="ghost"
                           size="icon-xs"
                           aria-label={`Remove dependency on ${dep.title}`}
-                          onClick={() => handleRemoveDependency(dep.id)}
+                          onClick={() => handleRemoveDependency(item.id, dep.id)}
                         >
                           <Unlink className="size-3.5" />
                         </Button>
@@ -312,7 +334,17 @@ export function ItemDetailView({ item, items, projects }: ItemDetailViewProps) {
                       >
                         {dep.title}
                       </Link>
-                      <StatusBadge status={dep.status} />
+                      <div className="flex shrink-0 items-center gap-2">
+                        <StatusBadge status={dep.status} />
+                        <Button
+                          variant="ghost"
+                          size="icon-xs"
+                          aria-label={`Remove dependency from ${dep.title}`}
+                          onClick={() => handleRemoveDependency(dep.id, item.id)}
+                        >
+                          <Unlink className="size-3.5" />
+                        </Button>
+                      </div>
                     </li>
                   ))}
                 </ul>
@@ -418,7 +450,7 @@ function AddDependencySelect({
         </SelectContent>
       </Select>
       {error && (
-        <p className="flex items-center gap-1.5 text-sm text-destructive">
+        <p role="alert" className="flex items-center gap-1.5 text-sm text-destructive">
           <TriangleAlert className="size-4 shrink-0" />
           {error}
         </p>

@@ -65,6 +65,13 @@ re-running `npx prisma migrate deploy`.
 | `npm run test:e2e`        | Playwright smoke test covering the acceptance criteria (needs the dev server running and a fresh DB) |
 | `npm run db:deploy`       | Apply database migrations (`prisma migrate deploy`)    |
 
+> **Test data:** `scripts/e2e-regressions.ts`, `scripts/e2e-ui-regressions.ts` and
+> `scripts/e2e-concurrency.ts`, `scripts/e2e-queue-concurrency.ts` and
+> `scripts/e2e-status-concurrency.ts` require a
+> fresh, disposable SQLite database. Start
+> the dev server with `DATABASE_URL` pointing to that test file; never run these
+> suites against the real `data/nox.db`.
+
 ## GitHub Actions
 
 Two workflows in `.github/workflows/`:

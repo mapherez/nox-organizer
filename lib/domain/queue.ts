@@ -47,7 +47,7 @@ export function buildQueueModel(items: ItemView[]): QueueModel {
 
   const queued = items
     .filter((i) => i.status === "queued")
-    .sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+    .sort((a, b) => (a.position ?? 0) - (b.position ?? 0) || a.id.localeCompare(b.id));
 
   const ready = queued.filter(isReady);
   const blocked = queued.filter(isBlocked);
@@ -61,7 +61,47 @@ export function buildQueueModel(items: ItemView[]): QueueModel {
 export function orderedQueued(items: ItemView[]): ItemView[] {
   return items
     .filter((i) => i.status === "queued")
-    .sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+    .sort((a, b) => (a.position ?? 0) - (b.position ?? 0) || a.id.localeCompare(b.id));
+}
+
+export interface QueueOrderEntry {
+  id: string;
+  position: number | null;
+  blocked: boolean;
+}
+
+/**
+ * Swap an item with its nearest neighbor in the same readiness group.
+ * The returned array is ordered globally; callers can renormalize positions.
+ * Returns null when the item does not exist or has no neighbor in its group.
+ */
+export function reorderWithinReadinessGroup<T extends QueueOrderEntry>(
+  entries: T[],
+  id: string,
+  direction: "up" | "down",
+): T[] | null {
+  const ordered = [...entries].sort(
+    (a, b) => (a.position ?? 0) - (b.position ?? 0) || a.id.localeCompare(b.id),
+  );
+  const current = ordered.find((entry) => entry.id === id);
+  if (!current) return null;
+
+  const group = ordered.filter((entry) => entry.blocked === current.blocked);
+  const groupIndex = group.findIndex((entry) => entry.id === id);
+  const targetIndex = direction === "up" ? groupIndex - 1 : groupIndex + 1;
+  if (groupIndex === -1 || targetIndex < 0 || targetIndex >= group.length) {
+    return null;
+  }
+
+  const target = group[targetIndex];
+  const reordered = [...ordered];
+  const currentIndex = reordered.findIndex((entry) => entry.id === id);
+  const targetGlobalIndex = reordered.findIndex((entry) => entry.id === target.id);
+  [reordered[currentIndex], reordered[targetGlobalIndex]] = [
+    reordered[targetGlobalIndex],
+    reordered[currentIndex],
+  ];
+  return reordered;
 }
 
 /* -------------------------------------------------------------------------- */

@@ -8,7 +8,7 @@ export function ShellFallback() {
         <header className="flex h-14 shrink-0 items-center border-b px-4">
           <div className="h-5 w-32 rounded bg-muted" />
         </header>
-        <main className="mx-auto w-full max-w-3xl flex-1 px-4 py-6 md:px-6">
+        <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-6 md:px-6">
           <div className="h-48 animate-pulse rounded-xl bg-muted" />
         </main>
         <div className="h-[52px] border-t md:hidden" />
